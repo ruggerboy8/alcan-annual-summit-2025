@@ -31,6 +31,7 @@ export type Database = {
           text_fallback: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           html: string
@@ -80,6 +81,7 @@ export type Database = {
           template_key: string
           template_version: number
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           error_message?: string | null
@@ -130,6 +132,7 @@ export type Database = {
           updated_at: string
           version: number
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           html: string
@@ -176,6 +179,7 @@ export type Database = {
           registration_status: string
           role: string | null
         }
+        ComputedFields: never
         Insert: {
           added_by_admin?: boolean
           attendee_type: string
