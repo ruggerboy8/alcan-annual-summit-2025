@@ -4,3 +4,11 @@
 - [x] Draft Lauren's instructions in the completion message.
 - [x] Correct shared-inbox broadcast counts and combined greetings.
 - [x] Verify shared-email check-in, export, edit, delete, and broadcast preview.
+
+# Broadcast email safeguards
+- [ ] Save the visible version before confirmation; require a matching successful test.
+- [ ] Remove placeholder draft values and reject unsafe broadcasts on the server.
+- [ ] Add full confirmation preview and typed recipient count.
+- [ ] Keep sent emails locked on screen, with duplication and blank-draft actions.
+- [ ] Improve campaign list and archive old placeholder drafts.
+- [ ] Verify end to end using a single test to johno@alcandentalcooperative.com; never send a real broadcast.

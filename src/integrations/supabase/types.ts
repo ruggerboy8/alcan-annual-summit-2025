@@ -16,9 +16,12 @@ export type Database = {
     Tables: {
       email_campaigns: {
         Row: {
+          archived_at: string | null
           created_at: string
           html: string
           id: string
+          last_test_at: string | null
+          last_test_hash: string | null
           name: string
           preheader: string | null
           prompt: string | null
@@ -33,9 +36,12 @@ export type Database = {
         }
         ComputedFields: never
         Insert: {
+          archived_at?: string | null
           created_at?: string
           html: string
           id?: string
+          last_test_at?: string | null
+          last_test_hash?: string | null
           name: string
           preheader?: string | null
           prompt?: string | null
@@ -49,9 +55,12 @@ export type Database = {
           updated_at?: string
         }
         Update: {
+          archived_at?: string | null
           created_at?: string
           html?: string
           id?: string
+          last_test_at?: string | null
+          last_test_hash?: string | null
           name?: string
           preheader?: string | null
           prompt?: string | null

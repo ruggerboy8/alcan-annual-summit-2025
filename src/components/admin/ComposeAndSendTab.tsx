@@ -22,7 +22,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useAdminApi } from "@/lib/admin-api";
-import EmailEditor from "./EmailEditor";
+import EmailEditor, { renderPreview } from "./EmailEditor";
+import { campaignHash, campaignContentError } from "../../../supabase/functions/_shared/campaign-safety";
 
 interface Props {
   token: string;
@@ -47,6 +48,8 @@ interface CampaignFull extends CampaignRow {
   preheader: string | null;
   html: string;
   text_fallback: string | null;
+  last_test_hash: string | null;
+  last_test_at: string | null;
 }
 
 const FILTER_LABEL: Record<Filter, string> = {
@@ -71,7 +74,10 @@ export default function ComposeAndSendTab({ token }: Props) {
 
   // Editor state
   const [campaignId, setCampaignId] = useState<string | null>(null);
-  const [name, setName] = useState("");
+  const [lastTestHash, setLastTestHash] = useState<string | null>(null);
+  const [sentRecord, setSentRecord] = useState<CampaignRow | null>(null);
+  const [confirmCount, setConfirmCount] = useState("");
+  const [currentHash, setCurrentHash] = useState<{ fingerprint: string; hash: string } | null>(null);
   const [prompt, setPrompt] = useState("");
   const [recipientFilter, setRecipientFilter] = useState<Filter>("all");
   const [subject, setSubject] = useState("");
@@ -99,6 +105,29 @@ export default function ComposeAndSendTab({ token }: Props) {
   const [dryRun, setDryRun] = useState<{ count: number; preview: { name: string; email: string }[] } | null>(null);
   const [dryRunLoading, setDryRunLoading] = useState(false);
   const [sendProgress, setSendProgress] = useState<{ sent: number; total: number } | null>(null);
+
+  const content = { subject, html, preheader, text_fallback: textFallback, recipient_filter: recipientFilter };
+  const fingerprint = JSON.stringify(content);
+  const fingerprintRef = useRef(fingerprint);
+  fingerprintRef.current = fingerprint;
+  const contentError = campaignContentError(content);
+  const tested = !!lastTestHash && currentHash?.fingerprint === fingerprint && currentHash.hash === lastTestHash;
+  const busy = saving || sending || testing || generating;
+  const locked = !!sentRecord;
+  const canSend = tested && !contentError && !locked;
+
+  useEffect(() => {
+    let cancelled = false;
+    campaignHash(content).then((hash) => { if (!cancelled) setCurrentHash({ fingerprint, hash }); });
+    return () => { cancelled = true; };
+    // The fingerprint covers every delivery field.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fingerprint]);
+
+  useEffect(() => {
+    setSendModalOpen(false);
+    setConfirmCount("");
+  }, [fingerprint, prompt, assets, campaignId]);
 
   const loadList = async () => {
     setListLoading(true);
@@ -133,43 +162,34 @@ export default function ComposeAndSendTab({ token }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
 
-  const startNew = async () => {
-    // Create a real draft row immediately so it shows up in the list and
-    // the user has something concrete to "Edit". Avoids the confusing
-    // "nothing happened" feeling of just clearing local state.
+  const startNew = async (duplicate = false) => {
     setSaving(true);
     try {
-      const stamp = new Date().toLocaleString();
       const data = await api("/admin-campaign-save", {
         method: "POST",
         body: {
-          id: null,
-          name: `New draft — ${stamp}`,
-          prompt: null,
-          subject: "Untitled draft",
-          preheader: null,
-          html: "<p>Start by writing your AI prompt below, or edit this HTML directly.</p>",
-          text_fallback: null,
-          recipient_filter: "all",
+          id: null, prompt: duplicate ? prompt || null : null,
+          subject: duplicate ? subject : "", preheader: duplicate ? preheader || null : null,
+          html: duplicate ? html : "", text_fallback: duplicate ? textFallback || null : null,
+          recipient_filter: duplicate ? recipientFilter : "all",
         },
       });
       const c = data.campaign;
       setCampaignId(c.id);
-      setName(c.name);
-      setPrompt("");
-      setRecipientFilter("all");
+      setPrompt(c.prompt ?? "");
+      setRecipientFilter(c.recipient_filter);
       setSubject(c.subject);
-      setPreheader("");
+      setPreheader(c.preheader ?? "");
       setHtml(c.html);
-      setTextFallback("");
+      setTextFallback(c.text_fallback ?? "");
+      setLastTestHash(null);
+      setSentRecord(null);
       setAssets([]);
       setHasContent(true);
-      setComposerCollapsed(false);
+      setComposerCollapsed(duplicate);
       setEditorResetKey((k) => k + 1);
       await loadList();
-      requestAnimationFrame(() => {
-        document.getElementById("ai-composer-anchor")?.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
+      requestAnimationFrame(() => document.getElementById("ai-composer-anchor")?.scrollIntoView({ behavior: "smooth", block: "start" }));
     } catch (err: any) {
       toast.error(err.message ?? "Failed to create draft");
     } finally {
@@ -187,7 +207,7 @@ export default function ComposeAndSendTab({ token }: Props) {
     try {
       await api("/admin-campaign-delete", { method: "POST", body: { id } });
       toast.success("Draft deleted.");
-      if (campaignId === id) startNew();
+      if (campaignId === id) { setCampaignId(null); setHasContent(false); setSubject(""); setHtml(""); setLastTestHash(null); }
       loadList();
     } catch (err: any) {
       toast.error(err.message ?? "Delete failed");
@@ -228,7 +248,8 @@ export default function ComposeAndSendTab({ token }: Props) {
       const data = await api("/admin-campaign-get", { query: { id } });
       const c: CampaignFull = data.campaign;
       setCampaignId(c.id);
-      setName(c.name);
+      setLastTestHash(c.last_test_hash ?? null);
+      setSentRecord(c.status === "sent" ? c : null);
       setPrompt(c.prompt ?? "");
       setRecipientFilter(c.recipient_filter);
       setSubject(c.subject);
@@ -275,94 +296,71 @@ export default function ComposeAndSendTab({ token }: Props) {
     }
   };
 
-  const saveDraft = async () => {
-    if (!subject.trim()) {
-      toast.error("Subject is required.");
-      return;
-    }
-    if (!html.trim()) {
-      toast.error("Email body is required.");
-      return;
-    }
+  const saveDraft = async (quiet = false): Promise<CampaignFull | null> => {
+    if (locked) return null;
+    const savingFingerprint = fingerprint;
     setSaving(true);
     try {
       const data = await api("/admin-campaign-save", {
         method: "POST",
-        body: {
-          id: campaignId,
-          name: name.trim() || "Untitled draft",
-          prompt: prompt || null,
-          subject,
-          preheader: preheader || null,
-          html,
-          text_fallback: textFallback || null,
-          recipient_filter: recipientFilter,
-        },
+        body: { id: campaignId, prompt: prompt || null, ...content,
+          preheader: preheader || null, text_fallback: textFallback || null },
       });
       setCampaignId(data.campaign.id);
-      toast.success("Draft saved.");
-      loadList();
+      setLastTestHash(data.campaign.last_test_hash ?? null);
+      if (fingerprintRef.current !== savingFingerprint) {
+        toast.error("The email changed while saving. Save the new version before continuing.");
+        return null;
+      }
+      if (!quiet) toast.success("Draft saved.");
+      void loadList();
+      return data.campaign;
     } catch (err: any) {
       toast.error(err.message ?? "Save failed");
-    } finally {
-      setSaving(false);
-    }
+      return null;
+    } finally { setSaving(false); }
   };
 
   const sendTest = async () => {
-    if (!subject.trim() || !html.trim()) {
-      toast.error("Subject and body are required.");
-      return;
-    }
+    if (contentError) { toast.error(contentError); return; }
+    const testingFingerprint = fingerprint;
     setTesting(true);
     try {
-      await api("/admin-email-send-test", {
+      const saved = await saveDraft(true);
+      if (!saved) return;
+      const expectedHash = await campaignHash(saved);
+      const data = await api("/admin-email-send-test", {
         method: "POST",
-        body: {
-          recipientEmail: testEmail.trim(),
-          subject,
-          html,
-          preheader: preheader || null,
-          text_fallback: textFallback || null,
-        },
+        body: { campaignId: saved.id, recipientEmail: testEmail.trim(), expectedHash },
       });
+      if (fingerprintRef.current === testingFingerprint) setLastTestHash(data.last_test_hash);
       toast.success(`Test sent to ${testEmail.trim()}.`);
-    } catch (err: any) {
-      toast.error(err.message ?? "Test send failed");
-    } finally {
-      setTesting(false);
-    }
+    } catch (err: any) { toast.error(err.message ?? "Test send failed"); }
+    finally { setTesting(false); }
   };
 
   const openSendModal = async () => {
-
-    if (!subject.trim() || !html.trim()) {
-      toast.error("Subject and body are required.");
-      return;
-    }
-    // Save first if no campaign id
-    if (!campaignId) {
-      await saveDraft();
-    }
-    setSendModalOpen(true);
+    if (!canSend || busy) return;
+    const reviewedFingerprint = fingerprint;
+    // Always save exactly the visible editor before showing confirmation.
+    const saved = await saveDraft(true);
+    if (!saved || saved.last_test_hash !== await campaignHash(saved)) return;
     setDryRun(null);
     setDryRunLoading(true);
     try {
       const data = await api("/admin-send-broadcast", {
-        method: "POST",
-        body: { recipientFilter, dryRun: true },
+        method: "POST", body: { recipientFilter: saved.recipient_filter, dryRun: true },
       });
+      if (fingerprintRef.current !== reviewedFingerprint) return;
       setDryRun({ count: data.count ?? 0, preview: data.preview ?? [] });
-    } catch (err: any) {
-      toast.error(err.message ?? "Failed to count recipients");
-      setSendModalOpen(false);
-    } finally {
-      setDryRunLoading(false);
-    }
+      setConfirmCount("");
+      setSendModalOpen(true);
+    } catch (err: any) { toast.error(err.message ?? "Failed to count recipients"); }
+    finally { setDryRunLoading(false); }
   };
 
   const confirmSend = async () => {
-    if (!campaignId) return;
+    if (!campaignId || !canSend || !dryRun || confirmCount !== String(dryRun.count) || sending) return;
     setSending(true);
     setSendProgress({ sent: 0, total: dryRun?.count ?? 0 });
 
@@ -383,7 +381,7 @@ export default function ComposeAndSendTab({ token }: Props) {
 
         const data = await api("/admin-send-broadcast", {
           method: "POST",
-          body: { campaignId, recipientFilter, dryRun: false },
+          body: { campaignId, recipientFilter, dryRun: false, expectedHash: lastTestHash },
         });
 
         sent += data.sent ?? 0;
@@ -409,8 +407,11 @@ export default function ComposeAndSendTab({ token }: Props) {
 
       setSendModalOpen(false);
       loadList();
-      // Reset editor — campaign is now sent and immutable
-      startNew();
+      // Keep the exact sent email visible; never silently replace the editor.
+      setSentRecord({ id: campaignId, subject, name: subject, status: "sent", recipient_filter: recipientFilter,
+        recipient_count: sent, sent_at: new Date().toISOString(), created_at: "", updated_at: "" });
+      const result = await api("/admin-campaign-get", { query: { id: campaignId } });
+      setSentRecord(result.campaign);
     } catch (err: any) {
       toast.error(
         `${err.message ?? "Send failed"}${sent ? ` (${sent} already sent — resuming will not duplicate them)` : ""}`,
@@ -430,7 +431,7 @@ export default function ComposeAndSendTab({ token }: Props) {
       <div className="rounded-lg border border-border bg-card shadow-sm">
         <div className="flex items-center justify-between p-4 border-b border-border">
           <h2 className="font-semibold text-base">Previous emails</h2>
-          <Button onClick={startNew} size="sm" variant="outline" disabled={saving}>
+          <Button onClick={() => startNew()} size="sm" variant="outline" disabled={busy}>
             {saving && !campaignId ? (
               <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
             ) : (
@@ -452,7 +453,7 @@ export default function ComposeAndSendTab({ token }: Props) {
             <table className="w-full text-sm">
               <thead className="text-left text-xs uppercase tracking-wide text-muted-foreground bg-muted/40">
                 <tr>
-                  <th className="px-4 py-2 font-medium">Name</th>
+                  <th className="px-4 py-2 font-medium">Subject</th>
                   <th className="px-4 py-2 font-medium">Recipients</th>
                   <th className="px-4 py-2 font-medium">Sent / Updated</th>
                   <th className="px-4 py-2 font-medium">Status</th>
@@ -463,8 +464,7 @@ export default function ComposeAndSendTab({ token }: Props) {
                 {campaigns.map((c) => (
                   <tr key={c.id} className="hover:bg-muted/30">
                     <td className="px-4 py-2.5">
-                      <div className="font-medium">{c.name}</div>
-                      <div className="text-xs text-muted-foreground truncate max-w-md">{c.subject}</div>
+                      <div className="font-medium break-words">{c.subject || "No subject yet"}</div>
                     </td>
                     <td className="px-4 py-2.5 text-muted-foreground">
                       {FILTER_LABEL[c.recipient_filter]}
@@ -482,8 +482,8 @@ export default function ComposeAndSendTab({ token }: Props) {
                         variant="outline"
                         className={
                           c.status === "sent"
-                            ? "bg-green-100 text-green-700 border-transparent"
-                            : "bg-amber-100 text-amber-700 border-transparent"
+                            ? "bg-success/10 text-success border-success/20"
+                            : "bg-muted text-muted-foreground border-border"
                         }
                       >
                         {c.status === "sent" ? "Sent" : "Draft"}
@@ -491,7 +491,7 @@ export default function ComposeAndSendTab({ token }: Props) {
                     </td>
                     <td className="px-4 py-2.5 text-right">
                       <div className="flex justify-end gap-1">
-                        <Button size="sm" variant="ghost" onClick={() => openCampaign(c.id)}>
+                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => openCampaign(c.id)}>
                           {c.status === "sent" ? "View" : "Edit"}
                         </Button>
                         {c.status === "draft" && (
@@ -499,7 +499,7 @@ export default function ComposeAndSendTab({ token }: Props) {
                             size="sm"
                             variant="ghost"
                             onClick={() => deleteCampaign(c.id, c.status)}
-                            disabled={deletingId === c.id}
+                            disabled={busy || deletingId === c.id}
                             className="text-destructive hover:text-destructive hover:bg-destructive/10"
                             aria-label="Delete draft"
                           >
@@ -520,7 +520,17 @@ export default function ComposeAndSendTab({ token }: Props) {
         )}
       </div>
 
+      {sentRecord && (
+        <div className="rounded-md border border-success/30 bg-success/10 p-4 space-y-3 text-success" role="status">
+          <div className="font-semibold">Sent to {sentRecord.recipient_count ?? 0} people at {sentRecord.sent_at ? new Date(sentRecord.sent_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "—"}. This email is locked.</div>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" disabled={busy} onClick={() => startNew(true)}>Duplicate as new draft</Button>
+            <Button variant="outline" disabled={busy} onClick={() => startNew()}>New blank draft</Button>
+          </div>
+        </div>
+      )}
       {/* AI Composer */}
+      {!locked && <fieldset disabled={busy} className="min-w-0">
       <div id="ai-composer-anchor" className="rounded-lg border border-border bg-card shadow-sm p-5 space-y-4 scroll-mt-4">
         <div className="flex items-center justify-between">
           <h2 className="flex items-center gap-2 font-semibold text-base">
@@ -658,6 +668,8 @@ export default function ComposeAndSendTab({ token }: Props) {
         )}
       </div>
 
+      </fieldset>}
+
       {/* Editor */}
       {hasContent && (
         <>
@@ -667,6 +679,9 @@ export default function ComposeAndSendTab({ token }: Props) {
               <Input
                 id="email-subject"
                 value={subject}
+                readOnly={locked}
+                disabled={busy}
+                placeholder="Enter the email subject"
                 onChange={(e) => setSubject(e.target.value)}
               />
             </div>
@@ -677,13 +692,23 @@ export default function ComposeAndSendTab({ token }: Props) {
               <Input
                 id="email-preheader"
                 value={preheader}
+                readOnly={locked}
+                disabled={busy}
                 onChange={(e) => setPreheader(e.target.value)}
                 placeholder="Optional but recommended"
               />
             </div>
           </div>
 
+          {!locked && <div className="max-w-sm">
+            <Label htmlFor="broadcast-audience">Audience</Label>
+            <Select value={recipientFilter} disabled={busy} onValueChange={(v) => setRecipientFilter(v as Filter)}>
+              <SelectTrigger id="broadcast-audience"><SelectValue /></SelectTrigger>
+              <SelectContent>{(["all", "staff", "guests"] as Filter[]).map((f) => <SelectItem key={f} value={f}>{FILTER_LABEL[f]} ({counts[f] ?? "…"})</SelectItem>)}</SelectContent>
+            </Select>
+          </div>}
           <EmailEditor
+            readOnly={locked || busy}
             html={html}
             text={textFallback}
             onHtmlChange={setHtml}
@@ -692,18 +717,7 @@ export default function ComposeAndSendTab({ token }: Props) {
             resetKey={editorResetKey}
           />
 
-          <div className="rounded-lg border border-border bg-card shadow-sm p-5 space-y-4">
-            <div>
-              <Label htmlFor="campaign-name" className="mb-1.5 block">
-                Campaign name <span className="text-muted-foreground font-normal">(internal only)</span>
-              </Label>
-              <Input
-                id="campaign-name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. 3-week reminder"
-              />
-            </div>
+          {!locked && <div className="rounded-lg border border-border bg-card shadow-sm p-5 space-y-4">
             <div className="rounded-md border border-dashed border-border bg-muted/20 p-3 space-y-2">
               <Label htmlFor="campaign-test-email" className="text-sm font-medium">
                 Send a test to yourself first
@@ -724,7 +738,7 @@ export default function ComposeAndSendTab({ token }: Props) {
                 <Button
                   variant="outline"
                   onClick={sendTest}
-                  disabled={testing || sending || !testEmail.trim()}
+                  disabled={busy || !testEmail.trim() || !!contentError}
                 >
                   {testing ? (
                     <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
@@ -736,7 +750,7 @@ export default function ComposeAndSendTab({ token }: Props) {
               </div>
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" onClick={saveDraft} disabled={saving || sending}>
+              <Button variant="outline" onClick={() => saveDraft()} disabled={busy}>
                 {saving ? (
                   <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
                 ) : (
@@ -746,21 +760,21 @@ export default function ComposeAndSendTab({ token }: Props) {
               </Button>
               <Button
                 onClick={openSendModal}
-                disabled={saving || sending}
+                disabled={busy || dryRunLoading || !canSend}
                 className="bg-primary hover:bg-primary/90 text-primary-foreground"
               >
                 <Send className="mr-1.5 h-4 w-4" />
                 Send Email
               </Button>
             </div>
-
-          </div>
+            {!canSend && <p className="text-sm text-muted-foreground" role="status">{contentError || "Send yourself a test of this version first"}</p>}
+          </div>}
         </>
       )}
 
       {/* Send confirmation modal */}
-      <Dialog open={sendModalOpen} onOpenChange={setSendModalOpen}>
-        <DialogContent className="max-w-lg">
+      <Dialog open={sendModalOpen} onOpenChange={(open) => { if (!sending) setSendModalOpen(open); }}>
+        <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto" onEscapeKeyDown={(e) => { if (sending) e.preventDefault(); }} onPointerDownOutside={(e) => { if (sending) e.preventDefault(); }}>
           <DialogHeader>
             <DialogTitle>Send broadcast email</DialogTitle>
             <DialogDescription>Review carefully — this cannot be undone.</DialogDescription>
@@ -768,9 +782,12 @@ export default function ComposeAndSendTab({ token }: Props) {
 
           <div className="space-y-4">
             <div className="rounded-md border border-border bg-muted/30 p-3 text-sm space-y-1">
-              <div><span className="text-muted-foreground">Subject:</span> <span className="font-medium">{subject}</span></div>
+              <div className="text-xl font-semibold break-words">{subject}</div>
+              {preheader && <div className="text-muted-foreground break-words">{preheader}</div>}
               <div><span className="text-muted-foreground">Audience:</span> {FILTER_LABEL[recipientFilter]}</div>
             </div>
+
+            <iframe title="Broadcast confirmation preview" sandbox="" srcDoc={renderPreview(html)} className="w-full h-[400px] rounded-md border border-border bg-background" />
 
             {dryRunLoading ? (
               <div className="text-sm text-muted-foreground flex items-center gap-2">
@@ -790,19 +807,23 @@ export default function ComposeAndSendTab({ token }: Props) {
               </div>
             ) : null}
 
-            <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+            <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
               <AlertTriangle className="h-4 w-4 mt-0.5 flex-shrink-0" />
-              <div>This action cannot be undone. Each person will receive one email.</div>
+              <div>This action cannot be undone. Each inbox will receive one email.</div>
             </div>
           </div>
 
+          <div className="space-y-2">
+            <Label htmlFor="confirm-recipient-count">Type {dryRun?.count ?? 0} to confirm the number of recipients</Label>
+            <Input id="confirm-recipient-count" inputMode="numeric" value={confirmCount} onChange={(e) => setConfirmCount(e.target.value)} disabled={sending} autoComplete="off" />
+          </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setSendModalOpen(false)} disabled={sending}>
               Cancel
             </Button>
             <Button
               onClick={confirmSend}
-              disabled={sending || dryRunLoading || !dryRun || dryRun.count === 0}
+              disabled={sending || dryRunLoading || !canSend || !dryRun || dryRun.count === 0 || confirmCount !== String(dryRun.count)}
               className="bg-primary hover:bg-primary/90 text-primary-foreground"
             >
               {sending ? (
@@ -813,7 +834,7 @@ export default function ComposeAndSendTab({ token }: Props) {
                     : "Sending…"}
                 </>
               ) : (
-                <>Yes, send to {dryRun?.count ?? 0} {dryRun?.count === 1 ? "person" : "people"}</>
+                <>Send to {dryRun?.count ?? 0} {dryRun?.count === 1 ? "person" : "people"}</>
               )}
             </Button>
           </DialogFooter>

@@ -14,7 +14,10 @@
 // The caller is expected to invoke this repeatedly until `done` is true.
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { corsHeaders, unauthorized, verifyAdminToken } from "../_shared/admin-auth.ts";
+import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
+import { z } from "npm:zod@3";
+import { campaignHash, campaignSendError } from "../_shared/campaign-safety.ts";
+import { unauthorized, verifyAdminToken } from "../_shared/admin-auth.ts";
 import { isValidEmail, renderTemplate, sendEmail } from "../_shared/email.ts";
 import {
   campaignKey,
@@ -25,8 +28,8 @@ import {
 } from "../_shared/broadcast.ts";
 
 const supabase = createClient(
-  Deno.env.get("SUPABASE_URL")!,
-  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+  Deno.env.get("SUPABASE_URL") ?? "",
+  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
 );
 
 const EVENT_VERSION = "v1-alcan-summit-2026";
@@ -116,13 +119,12 @@ Deno.serve(async (req) => {
     return json({ error: "Invalid JSON" }, 400);
   }
 
-  const campaignId = String(body?.campaignId ?? "");
-  const recipientFilter = body?.recipientFilter as Filter;
-  const dryRun = !!body?.dryRun;
-
-  if (!["all", "staff", "guests"].includes(recipientFilter)) {
-    return json({ error: "recipientFilter must be all|staff|guests" }, 400);
-  }
+  const parsed = z.object({
+    campaignId: z.string().uuid().optional(), recipientFilter: z.enum(["all", "staff", "guests"]),
+    dryRun: z.boolean().default(false), expectedHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  }).safeParse(body);
+  if (!parsed.success) return json({ error: "Invalid campaign or audience details." }, 400);
+  const { campaignId, recipientFilter, dryRun, expectedHash } = parsed.data;
 
   // Dry run: count + preview, no campaignId required
   if (dryRun) {
@@ -151,6 +153,12 @@ Deno.serve(async (req) => {
   if (campaign.status === "sent") {
     return json({ error: "Campaign already sent" }, 400);
   }
+
+  if (campaign.archived_at) return json({ error: "This draft is archived. Create a new draft instead." }, 400);
+  const safetyError = await campaignSendError(campaign);
+  if (safetyError) return json({ error: safetyError }, 400);
+  if (expectedHash !== await campaignHash(campaign)) return json({ error: "This email changed since you reviewed it. Save it and send a new test." }, 409);
+  if (recipientFilter !== campaign.recipient_filter) return json({ error: "The audience changed. Save it and send a new test." }, 409);
 
   const key = campaignKey(campaign.id);
 
@@ -223,7 +231,7 @@ Deno.serve(async (req) => {
       subject: renderTemplate(campaign.subject, vars),
       html: renderTemplate(campaign.html, vars),
       text: campaign.text_fallback ? renderTemplate(campaign.text_fallback, vars) : null,
-      preheader: campaign.preheader,
+      preheader: campaign.preheader ? renderTemplate(campaign.preheader, vars) : null,
     });
 
     if (result.ok) {

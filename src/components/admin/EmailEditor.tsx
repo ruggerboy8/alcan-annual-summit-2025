@@ -1,10 +1,12 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Code, Eye, Type } from "lucide-react";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 interface Props {
+  readOnly?: boolean;
   html: string;
   text: string;
   onHtmlChange: (next: string) => void;
@@ -22,7 +24,7 @@ const MOCK_VARS: Record<string, string> = {
   event_location: "Austin, TX",
 };
 
-function renderPreview(html: string): string {
+export function renderPreview(html: string): string {
   return html.replace(/\{\{(\w+)\}\}/g, (_, k) => MOCK_VARS[k] ?? `{{${k}}}`);
 }
 
@@ -33,6 +35,7 @@ function renderPreview(html: string): string {
  * Plain Text: textarea fallback.
  */
 export default function EmailEditor({
+  readOnly = false,
   html,
   text,
   onHtmlChange,
@@ -43,7 +46,7 @@ export default function EmailEditor({
   const [view, setView] = useState<"preview" | "html" | "text">(initialView);
 
   // When resetKey changes, snap back to preview so AI-generated content lands there.
-  useMemo(() => {
+  useEffect(() => {
     if (resetKey !== undefined) setView(initialView);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetKey]);
@@ -64,12 +67,13 @@ export default function EmailEditor({
           const Icon = t.icon;
           const active = view === t.id;
           return (
-            <button
+            <Button
               key={t.id}
               type="button"
+              variant="ghost"
               onClick={() => setView(t.id)}
               className={cn(
-                "flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors",
+                "rounded-none h-auto flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors",
                 active
                   ? "border-primary text-primary bg-background"
                   : "border-transparent text-muted-foreground hover:text-foreground",
@@ -77,7 +81,7 @@ export default function EmailEditor({
             >
               <Icon className="h-4 w-4" />
               {t.label}
-            </button>
+            </Button>
           );
         })}
       </div>
@@ -89,8 +93,7 @@ export default function EmailEditor({
             title="Email preview"
             sandbox=""
             srcDoc={previewSrcDoc}
-            className="bg-white border border-border rounded-md shadow-sm"
-            style={{ width: 600, maxWidth: "100%", minHeight: 600, height: "70vh" }}
+            className="bg-background border border-border rounded-md shadow-sm w-[600px] max-w-full min-h-[600px] h-[70vh]"
           />
         </div>
       )}
@@ -102,6 +105,8 @@ export default function EmailEditor({
           </Label>
           <Textarea
             id="email-html"
+            readOnly={readOnly}
+            placeholder="Start by writing your AI prompt below, or edit this HTML directly."
             value={html}
             onChange={(e) => onHtmlChange(e.target.value)}
             rows={22}
@@ -117,6 +122,8 @@ export default function EmailEditor({
           </Label>
           <Textarea
             id="email-text"
+            readOnly={readOnly}
+            placeholder="Enter the plain-text version"
             value={text}
             onChange={(e) => onTextChange(e.target.value)}
             rows={20}

@@ -1,10 +1,13 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { corsHeaders, unauthorized, verifyAdminToken } from "../_shared/admin-auth.ts";
+import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
+import { z } from "npm:zod@3";
+import { campaignHash, campaignContentError } from "../_shared/campaign-safety.ts";
+import { unauthorized, verifyAdminToken } from "../_shared/admin-auth.ts";
 import { renderTemplate, sendEmail } from "../_shared/email.ts";
 
 const supabase = createClient(
-  Deno.env.get("SUPABASE_URL")!,
-  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+  Deno.env.get("SUPABASE_URL") ?? "",
+  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
 );
 
 function json(body: unknown, status = 200) {
@@ -27,10 +30,16 @@ Deno.serve(async (req) => {
     return json({ error: "Invalid JSON" }, 400);
   }
 
-  const { templateKey, recipientEmail } = body ?? {};
-  if (!recipientEmail) {
-    return json({ error: "recipientEmail required" }, 400);
-  }
+  const parsed = z.object({
+    recipientEmail: z.string().email(), campaignId: z.string().uuid().optional(),
+    expectedHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    templateKey: z.string().max(255).optional(), subject: z.string().max(1000).optional(),
+    html: z.string().max(1000000).optional(), preheader: z.string().max(2000).nullable().optional(),
+    text_fallback: z.string().max(1000000).nullable().optional(),
+  }).safeParse(body);
+  if (!parsed.success) return json({ error: "Enter a valid test email address and email content." }, 400);
+  body = parsed.data;
+  const { templateKey, recipientEmail, campaignId, expectedHash } = body;
 
   // Summit start in Austin, TX (CST, UTC-6) — keeps {{days_until_summit}} live.
   const SUMMIT_START = new Date("2026-12-10T00:00:00-06:00");
@@ -52,7 +61,17 @@ Deno.serve(async (req) => {
   const inlineSubject = typeof body?.subject === "string" ? body.subject : null;
 
   let tpl: any;
-  if (inlineHtml && inlineSubject) {
+  let testedHash: string | null = null;
+  if (campaignId) {
+    const { data, error } = await supabase.from("email_campaigns").select("*").eq("id", campaignId).maybeSingle();
+    if (error || !data) return json({ error: "Draft not found." }, 404);
+    if (data.status !== "draft" || data.archived_at) return json({ error: "Only an editable draft can be tested for a broadcast." }, 400);
+    const contentError = campaignContentError(data);
+    if (contentError) return json({ error: contentError }, 400);
+    testedHash = await campaignHash(data);
+    if (expectedHash !== testedHash) return json({ error: "The draft changed. Save it and send a new test." }, 409);
+    tpl = data;
+  } else if (inlineHtml && inlineSubject) {
     tpl = {
       subject: inlineSubject,
       html: inlineHtml,
@@ -77,7 +96,7 @@ Deno.serve(async (req) => {
   const html = renderTemplate(tpl.html, vars);
   const text = tpl.text_fallback ? renderTemplate(tpl.text_fallback, vars) : null;
   const preheader = tpl.preheader ? renderTemplate(tpl.preheader, vars) : null;
-  const logKey = templateKey ?? "campaign-test";
+  const logKey = campaignId ? `campaign:${campaignId}` : templateKey ?? "campaign-test";
 
 
   const result = await sendEmail({
@@ -114,5 +133,19 @@ Deno.serve(async (req) => {
     sent_by: "admin",
   });
 
+  if (campaignId && testedHash) {
+    const testedAt = new Date().toISOString();
+    // Compare-and-set: a concurrent edit must never certify untested content.
+    let update = supabase.from("email_campaigns")
+      .update({ last_test_hash: testedHash, last_test_at: testedAt })
+      .eq("id", campaignId).eq("status", "draft").is("archived_at", null)
+      .eq("subject", tpl.subject).eq("html", tpl.html).eq("recipient_filter", tpl.recipient_filter);
+    for (const field of ["preheader", "text_fallback"] as const) {
+      update = tpl[field] === null ? update.is(field, null) : update.eq(field, tpl[field]);
+    }
+    const { data, error } = await update.select("id").maybeSingle();
+    if (error || !data) return json({ error: "The test was sent, but this draft changed. Send yourself a test of the new version." }, 409);
+    return json({ success: true, last_test_hash: testedHash, last_test_at: testedAt });
+  }
   return json({ success: true });
 });

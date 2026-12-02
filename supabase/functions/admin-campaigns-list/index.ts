@@ -22,7 +22,9 @@ Deno.serve(async (req) => {
   const { data, error } = await supabase
     .from("email_campaigns")
     .select("id, name, subject, status, recipient_filter, recipient_count, sent_at, created_at, updated_at")
-    .order("created_at", { ascending: false })
+    .is("archived_at", null)
+    .order("status", { ascending: true })
+    .order("updated_at", { ascending: false })
     .limit(200);
 
   if (error) return json({ error: error.message }, 500);
